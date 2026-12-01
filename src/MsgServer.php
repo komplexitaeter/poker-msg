@@ -535,7 +535,6 @@ class MsgServer implements MessageComponentInterface {
         if (isset($conn->resourceId)) {
             unset($this->lastReact[$conn->resourceId]);
             unset($this->lastDrag[$conn->resourceId]);
-        unset($this->lastDrag[$conn->resourceId]);
             unset($this->user_sub_hash[$conn->resourceId]);
             unset($this->user_subs[$conn->resourceId]);
             unset($this->user_cons[$conn->resourceId]);

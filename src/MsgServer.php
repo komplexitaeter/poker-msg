@@ -59,6 +59,21 @@ class MsgServer implements MessageComponentInterface {
     private array $mcpReactTimes = [];
     private float $mcpReactPrunedAt = 0.0;
 
+    // B-169: live positions while an item is dragged (magic estimation), "drag:<who>:<item>:<x>:<y>" and
+    // "drag:<who>:<item>:end". Only digits besides the prefix and "end", so never "pull" (older boards reload on any
+    // message that includes('pull')). Display only: poker-msg keeps no position, the drop goes through the PHP API.
+    public const DRAG_PATTERN = '/^drag:([0-9]{1,10}):([0-9]{1,10}):(?:([0-9]{1,4}):([0-9]{1,4})|end)$/D';
+    // B-169: rate limit per connection (sliding window of 1 s): moves above DRAG_MOVE_LIMIT are dropped; "end" gets a
+    // little headroom (DRAG_END_LIMIT), so the end of a drag still arrives after a burst of moves.
+    public const DRAG_MOVE_LIMIT = 15;
+    public const DRAG_END_LIMIT = 20;
+    // B-169: drag messages are never logged one by one, only counted (one line at most every INVALID_LOG_INTERVAL)
+    /** @var array<int, list<float>> resource id => times of the last forwarded drag messages (oldest first) */
+    private array $lastDrag = [];
+    /** @var array<string, int> outcome => drag messages since the last log line */
+    private array $dragCount = ['forwarded' => 0, 'rate' => 0, 'invalid' => 0, 'unsubscribed' => 0];
+    private float $dragLoggedAt = 0.0;
+
     public function __construct() {
         $this->logMsg("Starting up MsgServer");
         $this->users = Array();
@@ -86,10 +101,11 @@ class MsgServer implements MessageComponentInterface {
         $msg = trim((string)$msg);
         // Reactions (B-110) are logged by onReact() with their validated code only (B-131), never the mkeys.
         // B-159: never the team id in clear text (subscribe: only its hash prefix, see teamForLog())
-        if (!str_starts_with($msg, 'react:')) {
+        // B-169: drag messages are only counted (onDrag), several per second per dragging person
+        if (!str_starts_with($msg, 'react:') && !str_starts_with($msg, 'drag:')) {
             $this->logMsg("New message from $from->resourceId is: " . self::messageForLog($msg));
         }
-        // The client sends exactly "subscribe: <team_id>" (script.js) and "react:..." (B-110).
+        // The client sends exactly "subscribe: <team_id>" (script.js), "react:..." (B-110) and "drag:..." (B-169).
         // B-93: "push" is no longer supported (since B-81 the API notifies via UDP); like any other unknown
         // message it is ignored and only shows up in the "New message" log line above (only up to its first ':').
         if (str_starts_with($msg, 'subscribe:')) {
@@ -105,7 +121,76 @@ class MsgServer implements MessageComponentInterface {
             }
         } else if (str_starts_with($msg, 'react:')) {
             $this->onReact($from, $msg);
+        } else if (str_starts_with($msg, 'drag:')) {
+            $this->onDrag($from, $msg);
         }
+    }
+
+    /**
+     * B-169: forwards a drag message unchanged to every other connection of the sender's team (not to the sender: it
+     * draws its own item itself). Checks: subscribed, format (parseDrag), rate limit (dragAdmit). Dropped messages do
+     * not count for the rate limit. Nothing is logged per message, only the counters (logDragCounts).
+     */
+    private function onDrag(ConnectionInterface $from, string $msg): void {
+        $id = $from->resourceId;
+        $now = microtime(true);
+        if (!isset($this->user_subs[$id])) {
+            $this->countDrag('unsubscribed', $now);
+            return;
+        }
+        $drag = self::parseDrag($msg);
+        if ($drag === null) {
+            $this->countDrag('invalid', $now);
+            return;
+        }
+        $times = $this->lastDrag[$id] ?? [];
+        $ok = self::dragAdmit($times, str_ends_with($drag, ':end'), $now);
+        $this->lastDrag[$id] = $times;
+        if (!$ok) {
+            $this->countDrag('rate', $now);
+            return;
+        }
+        $hash = $this->user_sub_hash[$id];
+        foreach ($this->user_cons as $user) {
+            if ($user->resourceId !== $id && ($this->user_sub_hash[$user->resourceId] ?? null) === $hash) $user->send($drag);
+        }
+        $this->countDrag('forwarded', $now);
+    }
+
+    /**
+     * B-169: the normalized drag message "drag:<who>:<item>:<x>:<y>" or "drag:<who>:<item>:end", otherwise null.
+     * who (mkey, "0" = nobody, e.g. anonymous mode) and item: 1-10 digits; x, y: 1-4 digits. What they mean (e.g.
+     * per mille of the table) is settled between the boards.
+     */
+    public static function parseDrag(string $msg): ?string {
+        return preg_match(self::DRAG_PATTERN, trim($msg)) === 1 ? trim($msg) : null;
+    }
+
+    /**
+     * B-169: rate limit of one connection over $times (its forwarded drag messages, oldest first; pruned to the last
+     * second and, if admitted, extended in place): a move only below DRAG_MOVE_LIMIT, an end below DRAG_END_LIMIT.
+     */
+    public static function dragAdmit(array &$times, bool $end, float $now): bool {
+        $times = array_values(array_filter($times, fn($t) => $now - $t < 1.0));
+        if (count($times) >= ($end ? self::DRAG_END_LIMIT : self::DRAG_MOVE_LIMIT)) return false;
+        $times[] = $now;
+        return true;
+    }
+
+    /** B-169: counts a drag message and logs the counters at most once per INVALID_LOG_INTERVAL (no content). */
+    private function countDrag(string $outcome, float $now): void {
+        $this->dragCount[$outcome]++;
+        if ($now - $this->dragLoggedAt < self::INVALID_LOG_INTERVAL) return;
+        $parts = [];
+        foreach ($this->dragCount as $k => $n) $parts[] = "$k=$n";
+        $this->logMsg('drag: ' . implode(', ', $parts));
+        $this->dragCount = array_map(fn() => 0, $this->dragCount);
+        $this->dragLoggedAt = $now;
+    }
+
+    /** Number of connections in the drag rate-limit state (for tests). */
+    public function dragStateSize(): int {
+        return count($this->lastDrag);
     }
 
     /**
@@ -436,6 +521,7 @@ class MsgServer implements MessageComponentInterface {
 
     public function onClose(ConnectionInterface $conn) {
         unset($this->lastReact[$conn->resourceId]);
+        unset($this->lastDrag[$conn->resourceId]);
         unset($this->user_sub_hash[$conn->resourceId]);
         unset($this->user_subs[$conn->resourceId]);
         unset($this->user_cons[$conn->resourceId]);
@@ -448,6 +534,8 @@ class MsgServer implements MessageComponentInterface {
     public function onError(ConnectionInterface $conn, Exception $e) {
         if (isset($conn->resourceId)) {
             unset($this->lastReact[$conn->resourceId]);
+            unset($this->lastDrag[$conn->resourceId]);
+        unset($this->lastDrag[$conn->resourceId]);
             unset($this->user_sub_hash[$conn->resourceId]);
             unset($this->user_subs[$conn->resourceId]);
             unset($this->user_cons[$conn->resourceId]);

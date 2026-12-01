@@ -125,6 +125,26 @@ rules.
   someone else's daily quota); acceptable for a fun feature. On the MCP path PHP sets `from` from the seat.
   poker-msg forwards `from` as it comes; it attaches no meaning to it.
 
+### Drag messages (B-169)
+
+Magic estimation: while a person drags an item across the table, the other boards of the team show it moving live.
+poker-msg only relays these messages; nothing is stored, the drop itself goes through the PHP API (which then notifies
+with `pull` as usual).
+
+* Browser → server: `drag:<who>:<item>:<x>:<y>` while dragging and `drag:<who>:<item>:end` when the drag is over,
+  e.g. `drag:12:345:480:120`. `who` = mkey of the dragging person (`0` = nobody, e.g. anonymous mode), `item` = item
+  id, both 1-10 digits; `x`/`y` 1-4 digits (their meaning, e.g. per mille of the table, is settled between the
+  boards). Nothing else in the message: only digits besides `drag:` and `end`, so never `pull`. The connection must be
+  subscribed (`subscribe:<team_id>`).
+* Server → browser: the same text, at once, to every **other** connection subscribed to the sender's team (no echo:
+  the sender draws its own item itself). Not to other teams.
+* Rate limit per connection, sliding window of 1 s over the forwarded drag messages: moves only while fewer than
+  **15** were forwarded (`MsgServer::DRAG_MOVE_LIMIT`), `end` while fewer than **20** (`DRAG_END_LIMIT`), so the end
+  of a drag arrives even after a burst. Independent of the reaction limits. Dropped messages count for nothing.
+* Log: never one line per message (several per second per dragging person). Only counters, at most one line per
+  minute: `drag: forwarded=812, rate=3, invalid=0, unsubscribed=0` - no content, mkeys or team.
+* Like `from` of reactions, `who` is not verified; it only decides which name a board shows at the moving item.
+
 ### MCP wait endpoint (B-151)
 
 Holds the open `wait_for_change` requests of the MCP server (poker repo, `docs/mcp-concept.md`, section 8), so no

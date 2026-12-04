@@ -2,7 +2,7 @@
 /*
  * Integration tests for poker-msg (B-81): starts bin/msg-server.php on test ports,
  * connects minimal WebSocket clients and checks pull distribution, UDP notifications,
- * reactions (B-110), the "hb" heartbeat, the MCP wait and react endpoints (B-151) and that a failing UDP or HTTP bind
+ * reactions (B-110), drag messages (B-169), the "hb" heartbeat, the MCP wait and react endpoints (B-151) and that a failing UDP or HTTP bind
  * does not stop the server.
  *
  * Usage: php tests/run-tests.php   (needs vendor/, ports 18443-18448 free)
@@ -281,6 +281,25 @@ check($q->reactQuotaTake('teamA', '11', 'heart', $day2), 'allowed again from 00:
 check($q->reactQuotaSize() === 1, 'counts of the previous day are dropped on the first throw of a new day');
 check(!$q->reactQuotaTake('teamA', '11', 'heart', $day2 + 60), 'quota applies again on the new day');
 
+echo "parseDrag and drag rate limit (B-169)\n";
+check(MsgServer::parseDrag('drag:12:345:500:1000') === 'drag:12:345:500:1000', 'drag move accepted');
+check(MsgServer::parseDrag('drag:0:345:0:0') === 'drag:0:345:0:0', 'who 0 accepted (anonymous mode)');
+check(MsgServer::parseDrag('drag:12:345:end') === 'drag:12:345:end', 'drag end accepted');
+check(MsgServer::parseDrag("drag:12:345:end\n") === 'drag:12:345:end', 'trailing newline is trimmed');
+foreach (['drag:12:345:pull' => 'pull instead of end', 'drag:12:345:1:2:3' => 'extra field', 'drag:12:345:1' => 'missing y',
+          'drag::345:1:2' => 'empty who', 'drag:12::1:2' => 'empty item', 'drag:a:345:1:2' => 'letter in who',
+          'drag:12:345:12345:2' => '5-digit x', 'drag:12345678901:345:1:2' => '11-digit who', 'drag:12:345:-1:2' => 'sign',
+          "drag:12:345:1:2\nFAKE" => 'line break inside', 'drag:12:345:END' => 'upper-case end', 'drag: 12:345:1:2' => 'space'] as $bad => $what) {
+    check(MsgServer::parseDrag($bad) === null, "drag rejected: $what");
+}
+$times = [];
+$moves = 0;
+for ($i = 0; $i < 30; $i++) if (MsgServer::dragAdmit($times, false, 100.0 + $i * 0.01)) $moves++;
+check($moves === MsgServer::DRAG_MOVE_LIMIT, "at most " . MsgServer::DRAG_MOVE_LIMIT . " moves per second (got $moves)");
+check(MsgServer::dragAdmit($times, true, 100.5), 'an end still passes after a burst of moves');
+check(MsgServer::dragAdmit($times, false, 101.2), 'moves pass again after the window');
+check(count($times) <= MsgServer::DRAG_END_LIMIT, 'state per connection stays small');
+
 echo "notifications for teams without subscribers\n";
 $srv = new MsgServer();
 ob_start();
@@ -501,6 +520,34 @@ try {
     check($isReact($anon->receive(0.3)) === [] && $isReact($a1->receive(0.1)) === [], 'reaction from unsubscribed connection is dropped');
     $anon->close();
 
+    // B-169: drag messages go to the other connections of the team only, rate-limited, never logged one by one
+    $isDrag = fn(array $msgs) => array_values(array_filter($msgs, fn($m) => str_starts_with($m, 'drag:')));
+    foreach ([$a1, $a2, $b1] as $c) $c->receive(0.05);
+    $a1->send('drag:11:77:120:480');
+    $ra2 = $a2->receive(0.4); $ra1 = $a1->receive(0.1); $rb1 = $b1->receive(0.1);
+    check($isDrag($ra2) === ['drag:11:77:120:480'], 'drag forwarded to the team');
+    check($isDrag($ra1) === [], 'drag not echoed to the sender');
+    check($isDrag($rb1) === [], 'drag not forwarded to other teams');
+    check(!in_array('pull', $ra2, true), 'drag triggers no pull');
+    usleep(1000000); // the first move leaves the window
+    for ($i = 0; $i < 25; $i++) $a1->send("drag:11:77:$i:5");
+    $a1->send('drag:11:77:end');
+    $got = $isDrag($a2->receive(0.6));
+    check(count($got) === MsgServer::DRAG_MOVE_LIMIT + 1 && end($got) === 'drag:11:77:end',
+        'moves above the limit within 1 s are dropped, the end still arrives (got ' . count($got) . ')');
+    usleep(1000000);
+    $a2->send('drag:1:2:pull');
+    $a2->send("drag:1:2:3:4\nFAKE LOG LINE");
+    $a2->send('drag:1:2:3');
+    check($isDrag($a1->receive(0.4)) === [], 'invalid drag messages are dropped');
+    $a2->send('drag:0:9:1:1');
+    check($isDrag($a1->receive(0.4)) === ['drag:0:9:1:1'], 'anonymous drag (who 0) forwarded');
+    $loner = new WsClient(WS_PORT);
+    $loner->send('drag:1:2:3:4');
+    check($isDrag($a1->receive(0.3)) === [] && $isDrag($a2->receive(0.1)) === [], 'drag from unsubscribed connection is dropped');
+    $loner->close();
+    $a1->receive(0.05); $b1->receive(0.05);
+
     udp(NOTIFY_PORT, 'garbage');
     udp(NOTIFY_PORT, 'pull:' . str_repeat('x', 300));
     udp(NOTIFY_PORT, "pull:\x00\xff");
@@ -527,6 +574,9 @@ try {
     check(substr_count($logText, 'forwarded reaction') === 8, 'forwarded reactions logged');
     check(preg_match("/ignored reaction 'cake' from \\d+ \\(daily quota\\)$/m", $logText) === 1, 'reactions above the daily quota logged with code only (B-139)');
     check(!str_contains($logText, 'react:'), 'reaction content is not logged');
+    check(!preg_match('/drag:\d/', $logText) && !str_contains($logText, ':77:'), 'drag content is not logged (B-169)');
+    check(preg_match('/drag: forwarded=1, rate=0, invalid=0, unsubscribed=0$/m', $logText) === 1
+        && substr_count($logText, 'drag: ') === 1, 'drag messages only counted, one line per minute (B-169)');
     check(str_contains($logText, ".. ignored reaction 'wave' from ") && !str_contains($logText, ".. ignored reaction 'clap' from ")
         && preg_match("/ignored reaction 'wave' from \\d+ \\(rate limit 1s\\)$/m", $logText) === 1, 'dropped reactions logged with code and window (B-131)');
     $teamALog = MsgServer::teamForLog('teamA');
